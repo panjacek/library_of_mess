@@ -56,52 +56,35 @@ make run
 | `LIBRARY_DB`     | `./library.parquet`   | metadata database location     |
 | `THUMBNAILS_DIR` | `./.cache/thumbnails` | thumbnail cache                |
 | `THUMBNAIL_WORKERS` | `4`                   | parallel ffmpeg processes      |
-| `EMBEDDINGS_PATH` | `./.cache/embeddings.npz` | embedding store (semantic search groundwork) |
-| `MODEL_CACHE_DIR` | `~/.cache/library_of_mess/models` | downloaded model weights (optional extra) |
-| `EMBEDDINGS_DEVICE` | `cpu` | torch device for the encoder (`cuda` after installing CUDA wheels) |
-| `EMBEDDINGS_MODEL` | `google/siglip2-base-patch16-224` | any pinned `google/siglip2-*`; switching rebuilds the store automatically. `base-patch32-256` = ~3× faster indexing, lower recall |
+| `EMBEDDINGS_PATH` | `./.cache/embeddings_{model-slug}.npz` | embedding store (per-model slug; explicit path overrides) |
+| `EMBEDDINGS_SERVER_URL` | `http://llama-cpp:3001/v1` | hosted llama-server (OpenAI-compatible) for embeddings |
+| `EMBEDDINGS_MODEL` | `embeddinggemma-2-Q8_0` | model name served by llama-server; switching rebuilds the store automatically |
 | `SEARCH_FRAMES_PER_VIDEO` | `12` | frames sampled per video, spaced evenly across its duration |
 | `SEARCH_FRAME_INTERVAL` | `10` | fallback spacing when a video's duration is unknown |
 | `SEARCH_INDEX_BUDGET` | `25` | max videos sampled per search-page visit (0 = search only what's indexed) |
+| `SEARCH_MIN_MARGIN` | `0.03` | warn when top cosine minus corpus median drops below (soft "query not in library" signal) |
 
-## Semantic search (optional extra)
+## Semantic search (hosted llama-server)
 
-CLIP-style "find clips that look like X" runs **Google's SigLIP2-B/32 directly**
-(`google/siglip2-base-patch32-256`, Apache-2.0) via transformers + PyTorch
-(the `torch` package) on CPU — entirely local, no API, no converted artifacts.
-Not installed by default:
+"Find clips that look like X" runs **EmbeddingGemma-2** (Google, Apache-2.0)
+behind a llama-server the app talks to over HTTP — no ML packages, no model
+downloads, no torch. Start the server anywhere (docker, another box) with
+the `embeddinggemma-2-Q8_0` model and its `--mmproj` projector; point
+`EMBEDDINGS_SERVER_URL` at it.
 
-```bash
-uv sync --extra embeddings
-```
+Frames are embedded incrementally and cached in `EMBEDDINGS_PATH`, so
+re-scans only encode new videos (~0.5s/frame via the server, queries in
+milliseconds). Video resolution is irrelevant to search cost — embedding
+operates on 512px sampled frames, so a 4K library costs the same as a 720p one.
 
-First use downloads the checkpoint once (~1.1GB fp32, revision-pinned) into
-`MODEL_CACHE_DIR`; thumbnails are embedded incrementally and cached in
-`EMBEDDINGS_PATH`, so re-scans only encode new videos (~6 img/s indexing,
-~0.2s per query on a modern laptop CPU). Video resolution is irrelevant to
-search cost — embedding operates on 400px thumbnails, so a 4K library costs
-the same as a 720p one.
+On app start a background thread pings the server (`EMBEDDINGS_WARMUP=0` to
+disable), so the first search shows instantly when the server is warm. The
+app works fully without the server; only the search page refuses to rank.
 
-GPU later: install torch CUDA wheels instead of the pinned CPU ones and set
-`EMBEDDINGS_DEVICE=cuda`.
-
-### Where downloads live
-
-| content | location | lifetime |
-|---|---|---|
-| model weights (~1.1GB) | `MODEL_CACHE_DIR` → `~/.cache/library_of_mess/models` | permanent — never cleaned by the app; survives venv rebuilds, `make clean`, restarts; safe to back up |
-| embedding store | `EMBEDDINGS_PATH` | grows with your library (~3KB/frame); delete to force re-embed |
-| sampled frames | `.cache/thumbnails/_search/` | decode cache; delete to force re-sampling |
-
-`make clean` only wipes repo-relative caches — home-directory model weights
-are never touched. Contributors: the embedding stack is part of the default
-dev environment, so `make test` always exercises it. On app start the model
-loads in a background thread (`EMBEDDINGS_WARMUP=0` to disable), so the first
-search is ready without a cold wait.
-
-Without the extra, the app works as usual; the search page shows a hint
-instead. Research and measurements: [docs/research/embedding-models.md](docs/research/embedding-models.md),
-decision record: [docs/adr/0001-semantic-search-stack.md](docs/adr/0001-semantic-search-stack.md).
+Without a reachable server, the search page shows a hint. Decision record:
+[docs/adr/0003-embeddinggemma-backend.md](docs/adr/0003-embeddinggemma-backend.md),
+research history: [docs/research/embedding-models.md](docs/research/embedding-models.md),
+stack origin: [docs/adr/0001-semantic-search-stack.md](docs/adr/0001-semantic-search-stack.md).
 
 ## Docker
 
@@ -164,15 +147,14 @@ sudo chown -R $USER:$USER .cache
 
 The original vision: tagging **by content**, not just by hand —
 
-- scene embeddings (CLIP-style) → shipped as moment search: every video is
+- scene embeddings → shipped as moment search: every video is
   sampled into frames (one per `SEARCH_FRAME_INTERVAL` seconds, default 10) and
   each frame is embedded, so a query like "rainy descent" returns the exact
-  moment — with playback seeking straight to it. Runs the official Google
-  SigLIP2-B/32 checkpoint via transformers/PyTorch CPU behind an optional
-  `embeddings` extra (`uv sync --extra embeddings`); weights download once to a
-  cache dir, base install stays light.
-  Research and measurements: [docs/research/embedding-models.md](docs/research/embedding-models.md),
-  decision record: [docs/adr/0001-semantic-search-stack.md](docs/adr/0001-semantic-search-stack.md)
+  moment — with playback seeking straight to it. Runs EmbeddingGemma-2 behind
+  a hosted llama-server over HTTP (no ML packages in the app); the server is
+  yours to run, the app only needs `EMBEDDINGS_SERVER_URL` reachable.
+  Decision record: [docs/adr/0003-embeddinggemma-backend.md](docs/adr/0003-embeddinggemma-backend.md),
+  research history: [docs/research/embedding-models.md](docs/research/embedding-models.md)
 - audio transcription → searchable spoken-content tags
 - duplicate/near-duplicate detection across folders
 

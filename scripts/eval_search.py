@@ -33,7 +33,7 @@ from pathlib import Path
 from library_of_mess import config, database
 from library_of_mess.database import resolve_media_path
 from library_of_mess.embeddings import search, update_embeddings
-from library_of_mess.encoders import build_encoders, configured_model_id, weights_cached
+from library_of_mess.encoders import build_encoders, configured_model_id, server_ready
 from library_of_mess.moment_search import (
     collect_frames,
     group_hits,
@@ -55,18 +55,23 @@ from library_of_mess.thumbnails import generate_search_frames, search_frames_dir
 DEFAULT_LABELS = Path("eval_labels.json")
 
 
-def build_corpus(args: argparse.Namespace) -> tuple[dict[str, str], dict[str, float], list[Path], Path, int]:
-    """Return (videos, durations, frames_to_embed, store_path, frames_per_video).
+def build_corpus(
+    args: argparse.Namespace,
+) -> tuple[dict[str, str], dict[str, float], list[Path], Path, int, dict[str, str]]:
+    """Return (videos, durations, frames_to_embed, store_path, frames_per_video, all_videos).
 
-    `videos` maps stem -> display id; `durations` feeds timestamp math (empty in
-    thumbs mode); `frames_to_embed` are the images ranked by the harness;
-    `store_path` keeps both modes' npz caches separate.
+    `videos` maps stem -> display id for the --filter scope (what gets ranked);
+    `all_videos` is the whole library — embedding syncs against it so a filter
+    never prunes other videos' vectors from the shared store. `durations` feeds
+    timestamp math (empty in thumbs mode); `store_path` keeps both modes' npz
+    caches separate.
     """
     needle = args.filter.strip().lower()
     embeddings_file = config.embeddings_path()
     if args.from_thumbs:
         thumbs_root = config.thumbnails_dir()
-        matches = sorted(p for p in thumbs_root.glob("*.jpg") if not needle or needle in p.stem.lower())
+        all_matches = sorted(thumbs_root.glob("*.jpg"))
+        matches = [p for p in all_matches if not needle or needle in p.stem.lower()]
         videos = {p.stem: p.stem for p in matches}
         return (
             videos,
@@ -74,6 +79,7 @@ def build_corpus(args: argparse.Namespace) -> tuple[dict[str, str], dict[str, fl
             matches,
             embeddings_file.with_name(embeddings_file.stem + "_thumbs.npz"),
             1,
+            {p.stem: p.stem for p in all_matches},
         )
     db = database.load_db(config.db_path())
     if db is None or db.empty:
@@ -82,8 +88,9 @@ def build_corpus(args: argparse.Namespace) -> tuple[dict[str, str], dict[str, fl
     lengths = {
         str(row["path"]): float(row["length"]) for _, row in db.iterrows() if row["length"] and float(row["length"]) > 0
     }
-    videos = {Path(p).stem: str(p) for p in db["path"].astype(str) if not needle or needle in Path(p).stem.lower()}
-    return videos, lengths, [], embeddings_file, config.search_frames_per_video()
+    all_videos = {Path(p).stem: str(p) for p in db["path"].astype(str)}
+    videos = {s: p for s, p in all_videos.items() if not needle or needle in s.lower()}
+    return videos, lengths, [], embeddings_file, config.search_frames_per_video(), all_videos
 
 
 def sample_missing(videos: dict[str, str], lengths: dict[str, float]) -> None:
@@ -133,8 +140,8 @@ def rank_query(
 ) -> tuple[list[tuple[str, float, float]], HitStats]:
     """Top-k per-video hits for one query, plus its quality stats."""
     if from_thumbs:
-        # one image per video: the ranking already is per-video
-        grouped = [(stem, score, 0.0) for stem, score in raw_hits[:k]]
+        # one image per video: the ranking already is per-video; keep filter scope
+        grouped = [(stem, score, 0.0) for stem, score in raw_hits if stem in corpus][:k]
     else:
         grouped = group_hits(raw_hits, top_k=k, seconds_for=key_seconds, corpus=corpus)
     return grouped, summarize_hits(grouped, spec.relevant, [score for _, score in raw_hits])
@@ -165,7 +172,7 @@ def main() -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
-    videos, lengths, frames_override, store_path, density = build_corpus(args)
+    videos, lengths, frames_override, store_path, density, all_videos = build_corpus(args)
     if not videos:
         where = config.thumbnails_dir() if args.from_thumbs else f"filter '{args.filter}'"
         print(f"error: no videos match ({where})", file=sys.stderr)
@@ -173,21 +180,25 @@ def main() -> int:
 
     if args.from_thumbs:
         usable_frames = frames_override
+        store_scope = sorted(config.thumbnails_dir().glob("*.jpg"))  # whole cache: filter must not prune the store
         print(f"Corpus: {len(usable_frames)} poster thumbnails from {config.thumbnails_dir()}")
     else:
         sample_missing(videos, lengths)
         usable_frames, _orphans = collect_frames(search_frames_dir(), videos)
+        store_scope, _ = collect_frames(search_frames_dir(), all_videos)
 
     if not usable_frames:
         print("error: no usable images — nothing to evaluate", file=sys.stderr)
         return 1
 
     print(
-        "Loading encoders ... (first run downloads model weights)" if not weights_cached() else "Loading encoders ..."
+        "Loading encoders ... (llama-server not reachable — start it or set EMBEDDINGS_SERVER_URL)"
+        if not server_ready()
+        else "Loading encoders ..."
     )
     encode_images, encode_texts = build_encoders()
     stems, matrix = update_embeddings(
-        usable_frames,
+        store_scope,
         encode_images,
         store_path,
         batch_size=64,

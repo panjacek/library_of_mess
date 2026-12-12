@@ -53,7 +53,7 @@ def main() -> int:
             stems[-1] = args.anchor
     print(f"{len(thumbs)} thumbnails from {thumbs_dir}")
 
-    print("Loading encoders ... (first run downloads model weights)")
+    print("Loading encoders ...")
     try:
         encode_images, encode_texts = build_encoders()
     except RuntimeError as exc:

@@ -16,7 +16,7 @@ flowchart LR
     pages --> render["st.video / st.image"]
     pages -- "gallery" --> thumbs["thumbnails.py<br/>(ffmpeg frames, codec probe)"]
     thumbs --> cache[("thumbnail cache<br/>.jpg + .fail markers")]
-    pages -- "text query<br/>(optional extra)" --> encoders["encoders/torch_clip.py<br/>(google/siglip2-base-patch32-256,<br/>revision-pinned)"]
+    pages -- "text query" --> encoders["encoders/llama_server.py<br/>(hosted llama-server,<br/>EmbeddingGemma-2 via HTTP)"]
     encoders --> embeddings["embeddings.py<br/>(incremental npz store,<br/>cosine top-k)"]
     embeddings --> hits["ranked thumbnails → play"]
 ```
@@ -51,7 +51,8 @@ are migrated to library-relative ones on first load.
 | `LIBRARY_DIR`    | `./library`           | `/library` (ro mount)    |
 | `LIBRARY_DB`     | `./library.parquet`   | `/data/library.parquet`  |
 | `THUMBNAILS_DIR` | `./.cache/thumbnails` | `/data/thumbs`           |
-| `EMBEDDINGS_PATH` | `./.cache/embeddings.npz` | —                    |
+| `EMBEDDINGS_PATH` | `./.cache/embeddings_{model-slug}.npz` | —                    |
+| `EMBEDDINGS_SERVER_URL` | `http://llama-cpp:3001/v1` | — |
 | `THUMBNAIL_WORKERS` | `4`                   | (host only) parallel ffmpeg |
 
 Paths are resolved inside functions, never at import time — this is what lets

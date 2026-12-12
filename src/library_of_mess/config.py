@@ -24,13 +24,16 @@ def thumbnails_dir() -> Path:
 
 
 def embeddings_path() -> Path:
-    """Location of the CLIP embedding store (npz)."""
-    return Path(os.environ.get("EMBEDDINGS_PATH", "./.cache/embeddings.npz"))
+    """Location of the embedding store (npz), slugged per model so backends never mix."""
+    if override := os.environ.get("EMBEDDINGS_PATH"):
+        return Path(override)
+    slug = os.environ.get("EMBEDDINGS_MODEL", "default").replace("/", "-").replace(":", "-")
+    return Path(f"./.cache/embeddings_{slug}.npz")
 
 
-def model_cache_dir() -> Path:
-    """Cache directory for downloaded embedding model weights (ONNX files, tokenizer)."""
-    return Path(os.environ.get("MODEL_CACHE_DIR", "~/.cache/library_of_mess/models")).expanduser()
+def embeddings_server_url() -> str:
+    """Base URL of the hosted llama-server OpenAI-compatible API."""
+    return os.environ.get("EMBEDDINGS_SERVER_URL", "http://llama-cpp:3001/v1").rstrip("/")
 
 
 def thumbnail_workers() -> int:
@@ -51,3 +54,8 @@ def search_frames_per_video() -> int:
 def search_index_budget() -> int:
     """Max videos sampled per search-page visit (0 disables new sampling)."""
     return int(os.environ.get("SEARCH_INDEX_BUDGET", "25"))
+
+
+def search_min_margin() -> float:
+    """Warn when top cosine minus corpus median falls below this (soft reject heuristic)."""
+    return float(os.environ.get("SEARCH_MIN_MARGIN", "0.03"))

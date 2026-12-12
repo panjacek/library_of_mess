@@ -8,9 +8,21 @@ services:
       LIBRARY_DIR: /library
       LIBRARY_DB: /data/library.parquet
       THUMBNAILS_DIR: /data/thumbs
+      EMBEDDINGS_MODEL: ${EMBEDDINGS_MODEL:-embeddinggemma-2-Q8_0}
+      # container talks to the llama-server container over the shared network;
+      # .env's EMBEDDINGS_SERVER_URL stays localhost for native `make run`
+      EMBEDDINGS_SERVER_URL: http://llama-cpp:3001/v1
+
+    networks:
+      - default
+      - ollama-net
     volumes:
       - ${LIBRARY_PATH}:/library:ro
       - mess-data:/data
 
 volumes:
   mess-data:
+
+networks:
+  ollama-net:
+    external: true

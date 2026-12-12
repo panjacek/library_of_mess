@@ -1,6 +1,7 @@
 # ADR 0001: Semantic search stack
 
-Status: accepted (POC shipped) · Date: 2026-08-25 · Research: `docs/research/embedding-models.md`
+Status: superseded by `0003-embeddinggemma-backend.md` (model choice; npz store + pipeline live on) · Date: 2026-08-25
+Research: `docs/research/embedding-models.md`
 
 ## Context
 

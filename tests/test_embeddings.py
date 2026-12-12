@@ -104,6 +104,17 @@ def test_update_drops_stale_entries(tmp_path: Path) -> None:
     assert vectors.shape[0] == 1
 
 
+def test_update_merge_keeps_out_of_scope_entries(tmp_path: Path) -> None:
+    encode: ImageEncoder = lambda p: name_encoder(p)  # noqa: E731
+    store = config.embeddings_path()
+    update_embeddings([thumb(tmp_path, "a"), thumb(tmp_path, "b")], encode, store)
+
+    # name-filtered subset embeds only what's missing; the rest must survive
+    update_embeddings([thumb(tmp_path, "b"), thumb(tmp_path, "c")], encode, store, prune=False)
+    stems, _ = read_store(store)
+    assert stems == ["a", "b", "c"]
+
+
 def test_update_rebuilds_store_when_encoder_dim_changes(tmp_path: Path) -> None:
     store = config.embeddings_path()
     calls2: list[int] = []

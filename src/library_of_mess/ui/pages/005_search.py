@@ -5,8 +5,8 @@ button: each press samples at most SEARCH_INDEX_BUDGET new videos and embeds
 all not-yet-embedded frames. Pure logic lives in `moment_search.py`.
 """
 
-import importlib.util
 from pathlib import Path
+from statistics import median
 
 import numpy as np
 import streamlit as st
@@ -15,11 +15,12 @@ from streamlit.logger import get_logger
 from library_of_mess import config
 from library_of_mess.database import resolve_media_path
 from library_of_mess.embeddings import (
+    EmbeddingBackendError,
     load_embeddings,
     search,
     update_embeddings,
 )
-from library_of_mess.encoders import configured_model_id, weights_cached
+from library_of_mess.encoders import configured_model_id, server_ready
 from library_of_mess.moment_search import (
     collect_frames,
     group_hits,
@@ -34,11 +35,18 @@ st.set_page_config(page_title="Library of Mess - Search", page_icon="🔍", layo
 
 logger = get_logger(__name__)
 
-EXTRA_MISSING = importlib.util.find_spec("torch") is None or importlib.util.find_spec("transformers") is None
 
-if EXTRA_MISSING:
-    st.warning("Semantic search needs the optional ML stack (not installed).")
-    st.code("uv sync --extra embeddings", language="bash")
+@st.cache_resource(ttl=30)
+def _server_up() -> bool:
+    """Health check cached so widget reruns don't ping the server each time."""
+    return server_ready()
+
+
+if not _server_up():
+    st.warning(
+        "Embedding server not reachable — semantic search is down until it is back. "
+        "Start llama-server or set EMBEDDINGS_SERVER_URL."
+    )
     st.stop()
 
 db = ensure_db_loaded()
@@ -104,60 +112,68 @@ stems, matrix = stored if stored is not None else _empty_store()
 embedded_keys = set(stems)
 missing_frames = [p for p in usable_frames if p.stem not in embedded_keys]
 
-# --- explicit indexing only ---
-if plan.todo or missing_frames:
-    todo_count = len(plan.todo)
+# --- explicit indexing only: sampling (ffmpeg) and embedding are separate steps ---
+todo_count = len(plan.todo)
+missing_count = len(missing_frames)
+
+if todo_count:
     budget = int(
         st.number_input(
             "Videos to sample per press",
             min_value=0,
             max_value=max(todo_count, 1),
             value=min(max(config.search_index_budget(), 0), max(todo_count, 1)),
-            help="Cap on new videos sampled per press (SEARCH_INDEX_BUDGET sets the "
-            "default). Embedding of already-sampled frames is not capped.",
+            help="Cap on new videos sampled per press (SEARCH_INDEX_BUDGET sets the default). "
+            "Sampling only writes frame JPEGs — embedding happens with the separate button below.",
         )
     )
-    label = f"📥 Index now — {todo_count} video(s) to sample · {len(missing_frames)} frame(s) to embed"
-    if st.button(label, type="primary"):
+    if st.button(f"🎞 Sample {min(budget, todo_count)} of {todo_count} video(s)", disabled=budget == 0):
         batch = plan.todo[:budget]
         failures: list[str] = []
-        if batch:
-            progress = st.progress(0.0, text=f"Sampling {len(batch)} videos…")
-            for done, stem in enumerate(batch):
-                try:
-                    generate_search_frames(
-                        resolve_media_path(videos[stem]),
-                        frames_root,
-                        _timestamps_for(stem),
-                    )
-                except Exception as exc:
-                    logger.warning("frame sampling failed on %s: %s", stem, exc)
-                    failures.append(stem)
-                progress.progress((done + 1) / len(batch), text=f"Sampling {done + 1}/{len(batch)}")
-            progress.empty()
+        progress = st.progress(0.0, text=f"Sampling {len(batch)} videos…")
+        for done, stem in enumerate(batch):
+            try:
+                generate_search_frames(
+                    resolve_media_path(videos[stem]),
+                    frames_root,
+                    _timestamps_for(stem),
+                )
+            except Exception as exc:
+                logger.warning("frame sampling failed on %s: %s", stem, exc)
+                failures.append(stem)
+            progress.progress((done + 1) / len(batch), text=f"Sampling {done + 1}/{len(batch)}")
+        progress.empty()
         if failures:
             st.error(f"{len(failures)} decode failure(s): {', '.join(failures[:5])}")
+        st.rerun()
 
-        usable_now, _orphan_count = collect_frames(frames_root, videos)
-        newly_usable = [p for p in usable_now if p.stem not in embedded_keys]
-        if not usable_now or (not newly_usable and not embedded_keys):
-            st.error(
-                "Sampling produced no usable frames — store left untouched. Check the log for per-video ffmpeg errors."
-            )
-            st.stop()
-
-        spinner = "Embedding…" if weights_cached() else "Embedding… first run downloads Google SigLIP2 (~1.1GB)"
-        with st.spinner(spinner):
+if missing_count:
+    if st.button(f"📥 Embed {missing_count} frame(s) via llama-server", type="primary"):
+        try:
             encode_images, _text_enc = load_encoders()
+            bar = st.progress(0.0, text=f"Embedding 0/{missing_count} frames via llama-server…")
+
+            def _frame_progress(done: int, count: int) -> None:
+                bar.progress(done / count, text=f"Embedding {done}/{count} frames via llama-server…")
+
             update_embeddings(
-                usable_now,
+                # filtered scope on purpose; prune=False keeps other videos' vectors intact
+                usable_frames,
                 encode_images,
                 config.embeddings_path(),
-                batch_size=64,
+                # small chunks: progress ticks every few seconds at ~0.5s/frame
+                batch_size=16,
                 model_id=configured_model_id(),
+                progress=_frame_progress,
+                prune=False,
             )
+            bar.empty()
+        except EmbeddingBackendError as exc:
+            st.error(str(exc))
+            st.stop()
         st.rerun()
-else:
+
+if not todo_count and not missing_count:
     st.success("Everything sampled and embedded.")
 
 indexed_videos = {s.rsplit(".f", 1)[0] for s in stems}
@@ -171,11 +187,16 @@ if not query.strip():
     st.stop()
 
 if not stems:
-    st.warning("Press 📥 Index now first — the store is empty.")
+    st.warning("Press 📥 Embed first — the store is empty.")
     st.stop()
 
 _img_enc, encode_texts = load_encoders()
-raw_hits = search(encode_texts([query.strip()])[0], stems, matrix, k=max(k * 6, 36))
+try:
+    query_vec = encode_texts([query.strip()])[0]
+except EmbeddingBackendError as exc:
+    st.error(str(exc))
+    st.stop()
+raw_hits = search(query_vec, stems, matrix, k=max(k * 6, 36))
 grouped = group_hits(raw_hits, top_k=k, seconds_for=key_seconds, corpus=set(videos))
 
 if not grouped:
@@ -184,8 +205,20 @@ if not grouped:
 
 st.caption(f"Top {len(grouped)} of {len(stems)} indexed frames")
 
-# normalize scores to a 0-1 scale so the UI shows relative match strength
-# instead of raw SigLIP2 cosine (0-0.15, meaningless as absolute value)
+# honest scores: EG-2 cosine has real spread (unlike SigLIP2's 0.04-0.15 band);
+# top-minus-median margin is a soft "does the library even contain this" signal
+frame_scores = [score for _, score in raw_hits]
+top_score, median_score = frame_scores[0], float(median(frame_scores))
+margin = top_score - min(median_score, top_score)
+st.caption(f"top cosine {top_score:.3f} · corpus median {median_score:.3f} · margin {margin:.3f}")
+if margin < config.search_min_margin():
+    st.warning(
+        f"Weak separation (margin {margin:.3f} < {config.search_min_margin():.2f}) — "
+        f"the library may not contain anything matching '{query.strip()}'"
+    )
+
+# relative bar shows within-query ranking; the raw number in the caption is
+# the absolute signal worth comparing across queries
 scores = [s for _, s, _ in grouped]
 s_min, s_max = scores[0], scores[-1]  # grouped is sorted best-first
 span = s_max - s_min if s_max != s_min else 1.0
@@ -198,7 +231,7 @@ for pos, (video, score, timestamp) in enumerate(grouped):
         if preview is not None:
             st.image(str(preview))
         relative = (score - s_min) / span if span else 1.0
-        st.progress(relative, text=f"#{pos + 1}")
+        st.progress(relative, text=f"#{pos + 1} · {score:.3f}")
         st.caption(f"{video} · at {minutes}:{seconds:02d}")
         if st.button("▶ Play from moment", key=f"play_{video}"):
             st.session_state["play_video"] = videos[video]

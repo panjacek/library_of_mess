@@ -256,3 +256,18 @@ is fastest at small corpus, and only LanceDB survives past ~300k frames.
 **Verdict: plain stdlib SQLite file** — full analysis, schema, and migration
 trigger recorded in `docs/adr/0002-vector-storage.md`. Implementation deferred;
 the npz store remains operational until the swap lands.
+
+## Update 2026-10-10: EmbeddingGemma-2 replaces SigLIP2
+
+SigLIP2's documented ceiling on this corpus (anisotropy, dead item-level
+queries, so400m no-gain — `docs/findings/2026-08-26_findings_siglip2_limitations.md`)
+was accepted as a model-class limit, not a tuning problem. The owner already
+hosts **EmbeddingGemma-2** (Google, Apache-2.0, 768d shared text/image space,
+retrieval-tuned with task prefixes) behind an external llama-server with the
+`--mmproj` projector loaded. Live probe 2026-10-10: batch image+text embedding
+via OpenAI-compatible `/v1/embeddings`, cosine sanity 0.59–0.69 on unrelated
+thumbs (vs SigLIP2's 0.04–0.15 band).
+
+Decision + integration contract: `docs/adr/0003-embeddinggemma-backend.md`.
+Native sentence-transformers path documented as fallback only; not pursued
+while the hosted server stands.

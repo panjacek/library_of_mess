@@ -17,6 +17,10 @@ ImageEncoder = Callable[[list[Path]], np.ndarray]
 TextEncoder = Callable[[list[str]], np.ndarray]
 
 
+class EmbeddingBackendError(RuntimeError):
+    """Raised when the embedding backend is missing or unusable."""
+
+
 def current_model_id() -> str:
     """Identity of the embedding model the store must match (empty = untracked)."""
     return os.environ.get("EMBEDDINGS_MODEL", "")
@@ -60,16 +64,20 @@ def update_embeddings(
     store_path: Path,
     batch_size: int | None = None,
     model_id: str = "",
+    progress: Callable[[int, int], None] | None = None,
+    prune: bool = True,
 ) -> tuple[list[str], np.ndarray]:
     """Sync the embedding store with the thumbnail set, encoding only what is new.
 
-    Entries whose thumbnail disappeared are dropped; everything else is kept
-    cached, so repeated builds only cost the newly added videos. The store is
-    rebuilt whenever the encoder's identity (`model_id`) or output dimension
-    changes — vectors from different models must never mix, even when their
-    dims happen to match. `batch_size` encodes missing items in chunks (bounds
-    peak memory / gives progress loops something to chew on) without extra
-    store writes.
+    `prune=True` treats the input set as the full truth: entries outside it
+    (thumbnail disappeared) are dropped. `prune=False` merges instead — nothing
+    outside the input is touched, so a name-filtered subset can be embedded
+    without wiping the rest of the store. The store is rebuilt whenever the
+    encoder's identity (`model_id`) or output dimension changes — vectors from
+    different models must never mix, even when their dims happen to match.
+    `batch_size` encodes missing items in chunks (bounds peak memory / gives
+    progress loops something to chew on) without extra store writes.
+    `progress(done, total)` fires after every encoded item.
 
     Returns (sorted stems, row-aligned normalized vectors).
     """
@@ -82,7 +90,8 @@ def update_embeddings(
         stored = {}
 
     wanted = {p.stem: p for p in thumb_paths}
-    stored = {stem: vec for stem, vec in stored.items() if stem in wanted}
+    if prune:
+        stored = {stem: vec for stem, vec in stored.items() if stem in wanted}
     missing = [path for stem, path in sorted(wanted.items()) if stem not in stored]
 
     if missing:
@@ -91,7 +100,15 @@ def update_embeddings(
             if not batch_size or batch_size <= 0
             else [missing[i : i + batch_size] for i in range(0, len(missing), batch_size)]
         )
-        vectors = np.vstack([l2_normalize(encode_images(chunk)) for chunk in chunks])
+        total = len(missing)
+        done = 0
+        encoded: list[np.ndarray] = []
+        for chunk in chunks:
+            encoded.append(l2_normalize(encode_images(chunk)))
+            done += len(chunk)
+            if progress is not None:
+                progress(done, total)
+        vectors = np.vstack(encoded)
         if stored:
             existing_dim = next(iter(stored.values())).shape[0]
             if vectors.shape[1] != existing_dim:
@@ -99,6 +116,8 @@ def update_embeddings(
                 stored = {}
                 missing = sorted(wanted.values())
                 vectors = l2_normalize(encode_images(missing))
+                if progress is not None:
+                    progress(len(missing), len(missing))
         for path, vec in zip(missing, vectors):
             stored[path.stem] = vec
 
